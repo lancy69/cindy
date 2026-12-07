@@ -67,6 +67,7 @@ test('Skill installation checks, aborts and recovers through the Host route', { 
   let held = false;
   let generation = 0;
   let allowed = true;
+  let managedRoots = [];
   let archiveHook = async () => {};
   let detailHook = async () => {};
   let badChecksum = false;
@@ -135,7 +136,7 @@ test('Skill installation checks, aborts and recovers through the Host route', { 
       const mdPath = path.join(absolutePath, 'SKILL.md');
       return fs.existsSync(mdPath) ? [{ kind: 'skill', engine: 'claude-code', scope: 'project', name, absolutePath, mdPath, workingDir: project }] : [];
     }) }) }),
-    getBuiltInSkills: () => [], getManagedSkillRoots: () => [],
+    getBuiltInSkills: () => [], getManagedSkillRoots: () => managedRoots,
     getProjectRoots: async () => allowed ? [project] : [], getProjectRootsSync: () => allowed ? [project] : [],
     readCloudUserId: () => 'owner', canUseInstallCloud: () => true, assertWritable, profileHoldGeneration: () => generation,
     onUsageRefreshed: () => {}, onUninstallRecoveryError: error => errors.push(error),
@@ -267,6 +268,61 @@ test('Skill installation checks, aborts and recovers through the Host route', { 
   assert.equal((await use(await pick())).success, true);
   assert.deepEqual(refreshed, [{ project }, { project }]);
   assert.equal((await registryService.getInstall('local', target('local'))).origin, 'imported');
+
+  await t.test('global local import confirms an unscanned directory and backs up user files', async subtest => {
+    const home = path.join(root, 'fixture-home');
+    subtest.mock.method(os, 'homedir', () => home);
+    const destination = path.join(home, '.agents', 'skills', 'local');
+    const note = 'notes.txt';
+    fs.mkdirSync(destination, { recursive: true });
+    fs.writeFileSync(path.join(destination, note), 'Original user file');
+    const neighbor = path.join(path.dirname(destination), 'other.txt');
+    fs.writeFileSync(neighbor, 'Unrelated file');
+    const { grantToken } = await pick();
+    const attempt = (force, caller) => invoke('import-local', { grantToken, force }, caller);
+    await assert.rejects(attempt(true), { code: 'PRECONDITION_FAILED' });
+    const beforeConflict = fingerprint();
+    assert.equal((await attempt(false)).errorCode, 'CONFLICT_USER_OWNED');
+    assert.equal(fingerprint(), beforeConflict);
+    await assert.rejects(attempt(true, other), { code: 'PERMISSION_DENIED' });
+
+    const displaced = path.join(home, 'displaced');
+    fs.renameSync(destination, displaced);
+    await assert.rejects(attempt(true), { code: 'PRECONDITION_FAILED' });
+    fs.symlinkSync(displaced, destination, process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(attempt(true), { code: 'PRECONDITION_FAILED' });
+    fs.unlinkSync(destination);
+    fs.mkdirSync(destination);
+    fs.writeFileSync(path.join(destination, note), 'Replacement user file');
+    await assert.rejects(attempt(true), { code: 'PRECONDITION_FAILED' });
+    assert.equal(fs.readFileSync(path.join(destination, note), 'utf8'), 'Replacement user file');
+
+    assert.equal((await attempt(false)).errorCode, 'CONFLICT_USER_OWNED');
+    const manifest = path.join(destination, 'skill.md');
+    fs.writeFileSync(manifest, md('local', 'An unscanned Skill'));
+    await assert.rejects(attempt(true), { code: 'PRECONDITION_FAILED' });
+    assert.equal(fs.readFileSync(manifest, 'utf8'), md('local', 'An unscanned Skill'));
+    fs.unlinkSync(manifest);
+
+    managedRoots = [destination];
+    try {
+      await assert.rejects(attempt(true), { code: 'PERMISSION_DENIED' });
+      assert.equal(fs.readFileSync(path.join(destination, note), 'utf8'), 'Replacement user file');
+    } finally {
+      managedRoots = [];
+    }
+    assert.equal((await attempt(false)).errorCode, 'CONFLICT_USER_OWNED');
+    const result = await attempt(true);
+    assert.equal(result.success, true);
+    assert.equal(result.absolutePath, destination);
+    assert.equal(fs.readFileSync(path.join(destination, 'SKILL.md'), 'utf8'), md('local', 'Changed'));
+    assert.equal((await registryService.getInstall('local', destination)).origin, 'imported');
+    const backupRoot = path.join(profile, 'skillhub', 'backups', 'local');
+    const [backup] = fs.readdirSync(backupRoot);
+    assert.equal(fs.readFileSync(path.join(backupRoot, backup, note), 'utf8'), 'Replacement user file');
+    assert.equal(fs.readFileSync(path.join(displaced, note), 'utf8'), 'Original user file');
+    assert.equal(fs.readFileSync(neighbor, 'utf8'), 'Unrelated file');
+  });
 
   body = await pkg(update);
   const heldDownloads = [];

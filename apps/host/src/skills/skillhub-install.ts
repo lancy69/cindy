@@ -25,6 +25,7 @@ interface ImportGrant extends Binding {
   identity: string;
   until: number;
   busy: boolean;
+  unscannedConflict?: { target: string; original: string };
 }
 
 const sameBinding = (a: Binding, b: Binding) => a.document === b.document && a.instance === b.instance
@@ -47,8 +48,8 @@ export function createSkillhubInstall(ports: {
   checkSource(ctx: HostIpcHandlerContext, source: string): void;
   checkDestinationRoot(ctx: HostIpcHandlerContext, directory: string, root: string): void;
   destination(ctx: HostIpcHandlerContext, name: string, path: string | undefined, guard: Pick<InstallTransactionGuard, 'ownerId' | 'check' | 'settle'>,
-    selected?: SelectedDestination):
-    Promise<{ target: string; guard: InstallTransactionGuard }>;
+    selected?: SelectedDestination, operation?: 'local-import'):
+    Promise<{ target: string; guard: InstallTransactionGuard; unscanned: boolean }>;
   onError(error: unknown): void;
 }) {
   const grants = new Map<string, ImportGrant>();
@@ -207,15 +208,23 @@ export function createSkillhubInstall(ports: {
       throwIpcError('PERMISSION_DENIED', 'The selected Skill package is no longer authorized');
     }
     grant.busy = true;
+    if (!input.force) grant.unscannedConflict = undefined;
     try {
       const { opened } = await readPackage(ctx, grant.path, grant.identity);
       if (!opened.ok) return { success: false, errorCode: opened.errorCode, message: opened.message };
       const { metadata, materialize } = opened.pkg;
       const { name, version } = metadata;
       const authorId = ports.readCloudUserId() ?? '';
-      const { guard, target } = await ports.destination(ctx, name, input.installPath, current, selectedDestination(input, caller, name));
+      const selected = selectedDestination(input, caller, name);
+      const { guard, target, unscanned } = await ports.destination(ctx, name, input.installPath, current, selected, 'local-import');
       if (guard.original && !input.force) {
+        if (unscanned) grant.unscannedConflict = { target, original: guard.original };
         return { success: false, errorCode: 'CONFLICT_USER_OWNED', message: 'Skill destination already exists' };
+      }
+      const conflict = grant.unscannedConflict;
+      if (input.force && (unscanned || conflict)
+        && (!unscanned || conflict?.target !== target || conflict.original !== guard.original)) {
+        throwIpcError('PRECONDITION_FAILED', 'Skill destination changed or was not confirmed; select again');
       }
       const release = tryAcquireSkillInstallLock(name, 'local-import');
       if (!release) throwIpcError('PRECONDITION_FAILED', 'Skill installation is already in progress');

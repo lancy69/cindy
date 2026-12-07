@@ -111,6 +111,13 @@ function guardInstallCompatibilityLink(alias: string, target: string) {
   };
 }
 
+function assertUnscannedInstallTarget(target: string) {
+  if (['SKILL.md', 'skill.md'].some(name =>
+    fs.lstatSync(path.join(target, name), { bigint: true, throwIfNoEntry: false }))) {
+    throwIpcError('PRECONDITION_FAILED', 'Refresh the Skill list and retry');
+  }
+}
+
 /** Some volumes report dev/ino 0 for every file; two zeros cannot identify the same entity. */
 function hasDistinguishableIdentity(dev: string, ino: string): boolean {
   return !((dev === '0' || dev === '') && (ino === '0' || ino === ''));
@@ -246,7 +253,7 @@ export function createSkillhubIpcService(ports: SkillhubPorts) {
         throwIpcError('PERMISSION_DENIED', 'Selected Skill directory is outside the current account or is managed');
       }
     },
-    async destination(ctx, name, requested, current, selected) {
+    async destination(ctx, name, requested, current, selected, operation) {
       const resolved = resolveImportInstallPath(name, requested, os.homedir());
       if ('errorCode' in resolved) throwIpcError('INVALID_PARAMS', resolved.message);
       const source = resolved.finalDir;
@@ -301,7 +308,11 @@ export function createSkillhubIpcService(ports: SkillhubPorts) {
         }
       };
       checkRoot();
-      const previous = original ? await requireSkill(ctx, target) : undefined;
+      const match = original ? findSkill(ctx, target) : undefined;
+      // A plain local-import destination is authorized by its root, not by the Skill scan.
+      const unscanned = !!original && operation === 'local-import' && !linked && !match;
+      if (unscanned) assertUnscannedInstallTarget(target);
+      const previous = original && !unscanned ? await requireSkillMatch(ctx, match) : undefined;
       if (previous && (!previous.record.target || previous.record.target.linkOnly
         || previous.record.skill.builtIn || previous.record.skill.managedByPlugin || previous.record.pluginSnapshot)) {
         throwIpcError('PERMISSION_DENIED', 'Manage this Skill in its original installation');
@@ -311,9 +322,12 @@ export function createSkillhubIpcService(ports: SkillhubPorts) {
         if (previous) assertLatest(ctx, previous.revision);
       };
       check();
-      return { target, guard: {
+      return { target, unscanned, guard: {
         ...current, original, check, registryAlternates: [source, logical, ...(!linked && verifyLink ? [opposite] : [])],
-        beforeSwitch() { if (previous) assertPhysical(ctx, previous.record); },
+        beforeSwitch() {
+          if (previous) assertPhysical(ctx, previous.record);
+          else if (unscanned) assertUnscannedInstallTarget(target);
+        },
         ensureParent() {
           check();
           if (!discoveryIdentity) {
@@ -560,24 +574,41 @@ export function createSkillhubIpcService(ports: SkillhubPorts) {
     } catch { throwIpcError('PRECONDITION_FAILED', 'Skill source changed; refresh and retry'); }
   }
 
-  async function requireSkill(ctx: HostIpcHandlerContext, source: string, id?: string) {
-    const state = activeSnapshot(ctx);
-    const record = state?.grants?.records.find(({ skill, pluginSnapshot }) =>
+  type SkillMatch = {
+    record: SkillScanGrants['records'][number];
+    records: SkillScanGrants['records'];
+    revision: Scan;
+    source: string;
+  };
+
+  function findSkill(ctx: HostIpcHandlerContext, source: string, id?: string): SkillMatch | undefined {
+    const revision = activeSnapshot(ctx);
+    const records = revision?.grants?.records;
+    const record = records?.find(({ skill, pluginSnapshot }) =>
       (id === undefined || id === skill.id) && (skill.absolutePath === source
         || (pluginSnapshot && (skill.discoveryPaths ?? [skill.discoveredPath]).includes(source))));
-    if (!state?.grants || !record) throwIpcError('PRECONDITION_FAILED', 'Refresh the Skill list and retry');
+    return record && records && revision ? { record, records, revision, source } : undefined;
+  }
+
+  async function requireSkill(ctx: HostIpcHandlerContext, source: string, id?: string) {
+    return requireSkillMatch(ctx, findSkill(ctx, source, id));
+  }
+
+  async function requireSkillMatch(ctx: HostIpcHandlerContext, match: SkillMatch | undefined) {
+    if (!match) throwIpcError('PRECONDITION_FAILED', 'Refresh the Skill list and retry');
+    const { record, revision } = match;
     if (!record.pluginSnapshot && (record.skill.managedByPlugin
       || isPluginManagedSkillPath(record.skill.absolutePath, ports.getManagedSkillRoots()))) {
       throwIpcError('PERMISSION_DENIED', 'Plugin Skill requires an approved snapshot');
     }
-    if (record.skill.scope === 'project') await requireProject(ctx, state, projectRootKey(record.skill.projectRoot));
-    if (record.pluginSnapshot) await requirePluginSnapshot(ctx, state, record.pluginSnapshot);
-    assertLatest(ctx, state);
+    if (record.skill.scope === 'project') await requireProject(ctx, revision, projectRootKey(record.skill.projectRoot));
+    if (record.pluginSnapshot) await requirePluginSnapshot(ctx, revision, record.pluginSnapshot);
+    assertLatest(ctx, revision);
     assertPhysical(ctx, record);
-    return { record, records: state.grants.records, revision: state, source };
+    return match;
   }
 
-  async function requireSameSkill(ctx: HostIpcHandlerContext, before: Awaited<ReturnType<typeof requireSkill>>) {
+  async function requireSameSkill(ctx: HostIpcHandlerContext, before: SkillMatch) {
     const { skill } = before.record;
     const after = await requireSkill(ctx, before.source, skill.id);
     assertLatest(ctx, before.revision);
